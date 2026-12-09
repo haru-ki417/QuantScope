@@ -18,6 +18,13 @@ public enum StainChannel
     Dab,
 }
 
+/// <summary>画像から推定した 2 つの染料の色（OD の向き、単位ベクトル）。First はヘマトキシリン、Second はエオシンまたは DAB</summary>
+public sealed record StainVectors(double[] First, double[] Second, int UsedPixels)
+{
+    public string Describe(string secondName) => string.Create(System.Globalization.CultureInfo.InvariantCulture,
+        $"ヘマトキシリン ({First[0]:0.00}, {First[1]:0.00}, {First[2]:0.00})・{secondName} ({Second[0]:0.00}, {Second[1]:0.00}, {Second[2]:0.00})");
+}
+
 /// <summary>
 /// 色の分離（カラーデコンボリューション、Ruifrok と Johnston, 2001）。
 /// 明視野の染色画像では、光は染料に吸収され、吸光度（OD = −log₁₀(I / I₀)）は染料の量に比例して足し合わさる。
@@ -44,7 +51,7 @@ public static class ColorDeconvolution
     /// <summary>
     /// 1 つの染料の量（OD）を白黒の画像にする。濃く染まった所ほど大きい値（0〜3）。
     /// </summary>
-    public static Raster Amount(Raster color, StainChannel stain)
+    public static Raster Amount(Raster color, StainChannel stain, StainVectors? estimated = null)
     {
         ArgumentNullException.ThrowIfNull(color);
         if (!color.IsColor) throw new ArgumentException("色を分けるには、カラーの画像が必要です。", nameof(color));
@@ -55,6 +62,8 @@ public static class ColorDeconvolution
             StainChannel.HematoxylinHDab => (Hematoxylin, DabVector, 0),
             _ => (Hematoxylin, DabVector, 1),
         };
+        // 画像から推定した色があれば、標準の値の代わりに使う
+        if (estimated is not null) (a, b) = (estimated.First, estimated.Second);
         var inv = Inverse(StainMatrix(a, b));
         // 求める染料の列だけを使う: C_k = Σ_c OD_c · inv[c, k]
         double k0 = inv[0, index], k1 = inv[1, index], k2 = inv[2, index];
@@ -74,6 +83,113 @@ public static class ColorDeconvolution
             }
         });
         return new Raster(color.Width, color.Height, 1, dst, 0, MaxOpticalDensity);
+    }
+
+    /// <summary>
+    /// 画像から 2 つの染料の色を推定する（Macenko ら, 2009）。
+    /// ① 画素を OD にし、どの色も十分に吸収している（染まっている）画素だけを使う
+    /// ② OD のばらつきが最も大きい 2 方向（共分散行列の固有ベクトル）で平面を作り、各画素をその平面に写す
+    /// ③ 平面での角度の両端（外れ値を除くため percentile % と 100 − percentile %）を、2 つの染料の向きとする
+    /// 染まった画素が少なすぎる・色が 1 つしかないなど、推定できないときは null。
+    /// </summary>
+    public static StainVectors? EstimateVectors(Raster color, double odThreshold = 0.15, double percentile = 1.0, int maxSamples = 200_000)
+    {
+        ArgumentNullException.ThrowIfNull(color);
+        if (!color.IsColor) throw new ArgumentException("色を分けるには、カラーの画像が必要です。", nameof(color));
+        double i0 = color.NominalMax;
+        var lut = BuildOdLut(color);
+        var src = color.Data;
+        int stride = Math.Max(1, color.PixelCount / maxSamples);
+        var ods = new List<(double R, double G, double B)>();
+        for (int i = 0; i < color.PixelCount; i += stride)
+        {
+            int j = i * 3;
+            double r = Od(src[j], i0, lut), g = Od(src[j + 1], i0, lut), b = Od(src[j + 2], i0, lut);
+            if (r >= odThreshold && g >= odThreshold && b >= odThreshold) ods.Add((r, g, b));
+        }
+        if (ods.Count < 100) return null;
+
+        // 共分散行列
+        double mr = ods.Average(o => o.R), mg = ods.Average(o => o.G), mb = ods.Average(o => o.B);
+        var cov = new double[3, 3];
+        foreach (var (r, g, b) in ods)
+        {
+            double[] d = [r - mr, g - mg, b - mb];
+            for (int p = 0; p < 3; p++) for (int q = 0; q < 3; q++) cov[p, q] += d[p] * d[q];
+        }
+        for (int p = 0; p < 3; p++) for (int q = 0; q < 3; q++) cov[p, q] /= ods.Count - 1;
+        var (values, vectors) = SymmetricEigen(cov);
+        var order = Enumerable.Range(0, 3).OrderByDescending(k => values[k]).ToArray();
+        if (values[order[1]] <= 1e-12) return null; // 色が 1 つしかない
+        double[] e1 = Column(vectors, order[0]), e2 = Column(vectors, order[1]);
+        // OD はすべて正なので、平面の軸も正の向きにそろえる（角度が ±180° をまたがないように）
+        if (e1.Sum() < 0) e1 = [-e1[0], -e1[1], -e1[2]];
+        if (e2.Sum() < 0) e2 = [-e2[0], -e2[1], -e2[2]];
+
+        var angles = ods.Select(o => Math.Atan2((o.R * e2[0]) + (o.G * e2[1]) + (o.B * e2[2]), (o.R * e1[0]) + (o.G * e1[1]) + (o.B * e1[2])))
+            .OrderBy(a => a).ToArray();
+        double lo = Percentile(angles, percentile), hi = Percentile(angles, 100 - percentile);
+        double[] At(double t) => Normalize([(e1[0] * Math.Cos(t)) + (e2[0] * Math.Sin(t)), (e1[1] * Math.Cos(t)) + (e2[1] * Math.Sin(t)), (e1[2] * Math.Cos(t)) + (e2[2] * Math.Sin(t))]);
+        double[] v1 = At(lo), v2 = At(hi);
+        if (v1.Any(x => x < -0.05) || v2.Any(x => x < -0.05)) return null; // 吸光度が負の向き: 染料の色として成り立たない
+        static double[] Positive(double[] v) => Normalize([Math.Max(v[0], 1e-6), Math.Max(v[1], 1e-6), Math.Max(v[2], 1e-6)]);
+        v1 = Positive(v1);
+        v2 = Positive(v2);
+        // ヘマトキシリンは赤い光をよく吸う（R の OD が大きい）ので、R の成分が大きい方をヘマトキシリンとする
+        var (first, second) = v1[0] >= v2[0] ? (v1, v2) : (v2, v1);
+        double cos = (first[0] * second[0]) + (first[1] * second[1]) + (first[2] * second[2]);
+        if (cos > 0.995) return null; // 2 つがほぼ同じ向き: 分けられない
+        return new StainVectors(first, second, ods.Count);
+    }
+
+    private static double[] Column(double[,] m, int k) => [m[0, k], m[1, k], m[2, k]];
+
+    private static double Percentile(double[] sorted, double p)
+    {
+        double pos = (sorted.Length - 1) * Math.Clamp(p, 0, 100) / 100;
+        int i = (int)Math.Floor(pos);
+        return i + 1 < sorted.Length ? sorted[i] + ((sorted[i + 1] - sorted[i]) * (pos - i)) : sorted[i];
+    }
+
+    /// <summary>3×3 の対称行列の固有値と固有ベクトル（ヤコビ法、固有ベクトルは列）</summary>
+    internal static (double[] Values, double[,] Vectors) SymmetricEigen(double[,] matrix)
+    {
+        var a = (double[,])matrix.Clone();
+        var v = new double[3, 3] { { 1, 0, 0 }, { 0, 1, 0 }, { 0, 0, 1 } };
+        for (int sweep = 0; sweep < 50; sweep++)
+        {
+            double off = Math.Abs(a[0, 1]) + Math.Abs(a[0, 2]) + Math.Abs(a[1, 2]);
+            if (off < 1e-15) break;
+            for (int p = 0; p < 2; p++)
+            {
+                for (int q = p + 1; q < 3; q++)
+                {
+                    if (Math.Abs(a[p, q]) < 1e-18) continue;
+                    double theta = (a[q, q] - a[p, p]) / (2 * a[p, q]);
+                    double t = Math.Sign(theta == 0 ? 1 : theta) / (Math.Abs(theta) + Math.Sqrt((theta * theta) + 1));
+                    double c = 1 / Math.Sqrt((t * t) + 1), s = t * c;
+                    for (int k = 0; k < 3; k++)
+                    {
+                        double akp = a[k, p], akq = a[k, q];
+                        a[k, p] = (c * akp) - (s * akq);
+                        a[k, q] = (s * akp) + (c * akq);
+                    }
+                    for (int k = 0; k < 3; k++)
+                    {
+                        double apk = a[p, k], aqk = a[q, k];
+                        a[p, k] = (c * apk) - (s * aqk);
+                        a[q, k] = (s * apk) + (c * aqk);
+                    }
+                    for (int k = 0; k < 3; k++)
+                    {
+                        double vkp = v[k, p], vkq = v[k, q];
+                        v[k, p] = (c * vkp) - (s * vkq);
+                        v[k, q] = (s * vkp) + (c * vkq);
+                    }
+                }
+            }
+        }
+        return ([a[0, 0], a[1, 1], a[2, 2]], v);
     }
 
     /// <summary>8bit の画像は 256 通りしかないので、OD を先に表にしておく</summary>

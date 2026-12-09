@@ -178,16 +178,28 @@ public static class StepCatalog
         {
             Id = "stain", Title = "染色を分ける", Category = StepCategory.Adjust,
             Summary = "明視野の染色画像から、1 つの染料の量だけを取り出します（H&E・免疫染色の DAB など）。",
-            HowItWorks = "光は染料に吸収されるので、吸光度 OD = −log₁₀(I / 255) は染料の量に比例し、重なった染料の OD は足し算になります。染料ごとの色（R・G・B それぞれの吸光度の割合）を並べた行列の逆行列をかけると、画素の OD を染料ごとの量に分けられます（Ruifrok と Johnston のカラーデコンボリューション）。結果は染料の量（OD、0〜3）で、濃く染まった所ほど明るくなります。",
-            Tip = "免疫染色（DAB）で陽性の核を数えるときは、「DAB」を取り出して二値化します。核全体を数えて陽性率を出すなら、計測の条件で「測るもの」を「DAB の量」にし、「陽性を判定する」をオンにします。染料の色は標準的な値を使うので、染めむらの強い標本では分かれ方がずれることがあります。",
-            Parameters = [new("stain", "取り出す染料", ParamKind.Choice, 3) { Choices = ["ヘマトキシリン（H&E）", "エオシン（H&E）", "ヘマトキシリン（H-DAB）", "DAB（H-DAB）"] }],
+            HowItWorks = "光は染料に吸収されるので、吸光度 OD = −log₁₀(I / 255) は染料の量に比例し、重なった染料の OD は足し算になります。染料ごとの色（R・G・B それぞれの吸光度の割合）を並べた行列の逆行列をかけると、画素の OD を染料ごとの量に分けられます（Ruifrok と Johnston のカラーデコンボリューション）。結果は染料の量（OD、0〜3）で、濃く染まった所ほど明るくなります。「染料の色」を「この画像から推定」にすると、標本ごとの色の違いに合わせます（Macenko 法：染まった画素の OD のばらつきが大きい 2 方向で平面を作り、その平面での角度の両端を 2 つの染料の色とします）。",
+            Tip = "免疫染色（DAB）で陽性の核を数えるときは、「DAB」を取り出して二値化します。核全体を数えて陽性率を出すなら、計測の条件で「測るもの」を「DAB の量」にし、「陽性を判定する」をオンにします。染料の色が標準とずれている標本（染めむら・施設やスキャナーの違い）では、「染料の色」を「この画像から推定」にすると分かれ方が良くなることがあります。推定には、組織が写っていて、それぞれの染料だけで染まった所（核だけ・DAB だけの所など）もある画像が向いています（背景ばかりだと推定できず、標準の値に戻します）。",
+            Parameters =
+            [
+                new("stain", "取り出す染料", ParamKind.Choice, 3) { Choices = ["ヘマトキシリン（H&E）", "エオシン（H&E）", "ヘマトキシリン（H-DAB）", "DAB（H-DAB）"] },
+                new("vectors", "染料の色", ParamKind.Choice, 0) { Choices = ["標準の値（Ruifrok と Johnston）", "この画像から推定（Macenko 法）"] },
+            ],
             Apply = (s, p, c) =>
             {
                 if (!s.Image.IsColor) throw new StepNotApplicableException("染色を分けるには、カラーの画像が必要です（前の手順で白黒にしていないか確かめてください）。");
                 var stain = (StainChannel)p.GetInt("stain");
-                var amount = ColorDeconvolution.Amount(s.Image, stain);
+                StainVectors? estimated = null;
+                string how = "";
+                if (p.GetInt("vectors") == 1)
+                {
+                    estimated = ColorDeconvolution.EstimateVectors(s.Image);
+                    if (estimated is null) c.Warning = "染まった所が少ないか色が 1 つしかないため、染料の色を推定できませんでした。標準の値で分けています。";
+                    else how = "・推定した色 " + estimated.Describe(stain is StainChannel.HematoxylinHE or StainChannel.EosinHE ? "エオシン" : "DAB");
+                }
+                var amount = ColorDeconvolution.Amount(s.Image, stain, estimated);
                 double mean = amount.Data.Average(v => (double)v);
-                c.Info = string.Create(CultureInfo.InvariantCulture, $"{ColorDeconvolution.Title(stain)}・平均の量 {mean:0.000}");
+                c.Info = string.Create(CultureInfo.InvariantCulture, $"{ColorDeconvolution.Title(stain)}・平均の量 {mean:0.000}{how}");
                 return s with { Image = amount };
             },
         },
