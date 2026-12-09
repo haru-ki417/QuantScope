@@ -184,4 +184,103 @@ public class SampleAndReportTests
         Assert.Contains("<svg", html, StringComparison.Ordinal);
         Assert.Equal(10, html.Split("<tr><td>", StringSplitOptions.None).Length - 1);
     }
+
+    /// <summary>標準とは違う色の 2 つの染料を、場所ごとに違う量で重ねた画像（推定のテスト用）</summary>
+    private static Raster TwoStainImage(double[] first, double[] second, int size = 120, int seed = 7)
+    {
+        static double[] N(double[] v) { double n = Math.Sqrt((v[0] * v[0]) + (v[1] * v[1]) + (v[2] * v[2])); return [v[0] / n, v[1] / n, v[2] / n]; }
+        double[] a = N(first), b = N(second);
+        var rnd = new Random(seed);
+        var img = Raster.CreateColor(size, size);
+        for (int i = 0; i < size * size; i++)
+        {
+            // 4 割は背景（ほぼ白）、残りは 2 つの染料をいろいろな割合で重ねる
+            double ca = 0, cb = 0;
+            if (rnd.NextDouble() > 0.4) { ca = rnd.NextDouble() * 1.2; cb = rnd.NextDouble() * 1.2; if (rnd.NextDouble() < 0.3) ca *= 0.1; else if (rnd.NextDouble() < 0.3) cb *= 0.1; }
+            for (int c = 0; c < 3; c++)
+                img.Data[(i * 3) + c] = (float)Math.Clamp(Math.Round(255 * Math.Pow(10, -((ca * a[c]) + (cb * b[c]) + 0.02))), 0, 255);
+        }
+        return img;
+    }
+
+    private static double AngleDegrees(double[] u, double[] v)
+    {
+        double d = 0, nu = 0, nv = 0;
+        for (int c = 0; c < 3; c++) { d += u[c] * v[c]; nu += u[c] * u[c]; nv += v[c] * v[c]; }
+        return Math.Acos(Math.Clamp(d / Math.Sqrt(nu * nv), -1, 1)) * 180 / Math.PI;
+    }
+
+    [Fact]
+    public void 染料の色を画像から推定すると_標準とずれた色でも元の色に近づく()
+    {
+        // 標準（H 0.650, 0.704, 0.286 ／ DAB 0.268, 0.570, 0.776）から、わざとずらした色
+        double[] h = [0.55, 0.75, 0.37], dab = [0.20, 0.50, 0.84];
+        var est = ColorDeconvolution.EstimateVectors(TwoStainImage(h, dab));
+        Assert.NotNull(est);
+        Assert.True(AngleDegrees(est.First, h) < 4, $"ヘマトキシリンのずれ {AngleDegrees(est.First, h):0.0}°");
+        Assert.True(AngleDegrees(est.Second, dab) < 4, $"DAB のずれ {AngleDegrees(est.Second, dab):0.0}°");
+    }
+
+    [Fact]
+    public void 推定した色で分けると_標準の値より染料の量が正しく戻る()
+    {
+        double[] h = [0.55, 0.75, 0.37], dab = [0.20, 0.50, 0.84];
+        var img = Raster.CreateColor(2, 1);
+        static double[] N(double[] v) { double n = Math.Sqrt((v[0] * v[0]) + (v[1] * v[1]) + (v[2] * v[2])); return [v[0] / n, v[1] / n, v[2] / n]; }
+        double[] a = N(h), b = N(dab);
+        // 1 画素目: H だけ 0.8、2 画素目: DAB だけ 0.8
+        for (int c = 0; c < 3; c++)
+        {
+            img.Data[c] = (float)(255 * Math.Pow(10, -(0.8 * a[c])));
+            img.Data[3 + c] = (float)(255 * Math.Pow(10, -(0.8 * b[c])));
+        }
+        var est = ColorDeconvolution.EstimateVectors(TwoStainImage(h, dab));
+        var withEstimate = ColorDeconvolution.Amount(img, StainChannel.Dab, est);
+        var withStandard = ColorDeconvolution.Amount(img, StainChannel.Dab);
+        // H だけの画素に DAB が混ざって見える量が、推定した色では小さくなる
+        Assert.True(withEstimate.Data[0] < 0.05, $"推定: H だけの所の DAB {withEstimate.Data[0]:0.000}");
+        Assert.True(withEstimate.Data[0] < withStandard.Data[0]);
+        Assert.InRange(withEstimate.Data[1], 0.7, 0.9);
+    }
+
+    [Fact]
+    public void 染料の色を推定できない画像では_null_を返し手順は標準の値に戻す()
+    {
+        var white = Raster.CreateColor(50, 50);
+        Array.Fill(white.Data, 250f);
+        Assert.Null(ColorDeconvolution.EstimateVectors(white));
+
+        var step = StepCatalog.Create("stain", white);
+        step.Values["vectors"] = 1;
+        var run = PipelineRunner.Run(white, Calibration.Pixels, [step]);
+        Assert.True(run.Outcomes[0].Applied);
+        Assert.Contains("推定できません", run.Outcomes[0].Warning, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void 対称行列の固有値と固有ベクトル()
+    {
+        double[,] m = { { 4, 1, 0 }, { 1, 3, 1 }, { 0, 1, 2 } };
+        var (values, vectors) = ColorDeconvolution.SymmetricEigen(m);
+        for (int k = 0; k < 3; k++)
+        {
+            for (int r = 0; r < 3; r++)
+            {
+                double mv = (m[r, 0] * vectors[0, k]) + (m[r, 1] * vectors[1, k]) + (m[r, 2] * vectors[2, k]);
+                Assert.Equal(values[k] * vectors[r, k], mv, 9);
+            }
+        }
+        Assert.Equal(9, values.Sum(), 9); // 対角和
+    }
+
+    [Fact]
+    public void 免疫染色の見本では_推定した色が標準の色に近い()
+    {
+        // 見本は標準の色で作っている。ただし陽性の核にもヘマトキシリンが必ず重なり、DAB だけの所がないので、
+        // 推定した DAB の向きはヘマトキシリン寄りに少しずれる（Macenko 法の性質）。大きく外れないことだけを確かめる
+        var est = ColorDeconvolution.EstimateVectors(SampleImages.Create("ihc").Image);
+        Assert.NotNull(est);
+        Assert.True(AngleDegrees(est.First, [0.650, 0.704, 0.286]) < 15, $"ヘマトキシリン {AngleDegrees(est.First, [0.650, 0.704, 0.286]):0.0}°");
+        Assert.True(AngleDegrees(est.Second, [0.268, 0.570, 0.776]) < 15, $"DAB {AngleDegrees(est.Second, [0.268, 0.570, 0.776]):0.0}°");
+    }
 }
